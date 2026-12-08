@@ -595,12 +595,17 @@ fn log_cold_split(prefix: &str, split: &storage_meter::ColdStoreSplit) {
 
 /// Print one query window's per-request read trace — the exact files and byte
 /// ranges behind the fan count, in request order.
-fn log_query_read_trace(prefix: &str, phase: &str, trace: &[storage_meter::TraceEntry]) {
+fn log_query_read_trace(
+    prefix: &str,
+    phase: &str,
+    trace: &[storage_meter::TraceEntry],
+    max: usize,
+) {
     if trace.is_empty() {
         return;
     }
     eprintln!("[{prefix}] {phase} read trace ({} requests):", trace.len());
-    for entry in trace.iter().take(COLD_TRACE_PRINT_MAX) {
+    for entry in trace.iter().take(max) {
         let class = storage_meter::UriClass::of(&entry.uri);
         // Elide the `_infino_<uuid>_vector_index/` prefix: the class label
         // already says "hidden", and the tail is the interesting part.
@@ -621,11 +626,8 @@ fn log_query_read_trace(prefix: &str, phase: &str, trace: &[storage_meter::Trace
             ),
         }
     }
-    if trace.len() > COLD_TRACE_PRINT_MAX {
-        eprintln!(
-            "[{prefix}]   … and {} more requests",
-            trace.len() - COLD_TRACE_PRINT_MAX
-        );
+    if trace.len() > max {
+        eprintln!("[{prefix}]   … and {} more requests", trace.len() - max);
     }
 }
 
@@ -1216,7 +1218,7 @@ fn measure_routing_state_with(
         if let Some(trace) = warm_trace
             && !trace.is_empty()
         {
-            log_query_read_trace(label, "warm measurement", &trace);
+            log_query_read_trace(label, "warm measurement", &trace, COLD_TRACE_PRINT_MAX);
         }
         // Lower-median (n-1)/2 via the shared helper, matching every other
         // warm p50 in the harness (per-shape search table, summarize) so the
@@ -1248,7 +1250,7 @@ fn measure_routing_state_with(
         assert_expected_cold_reads(
             label,
             gate.expected,
-            &cold.split,
+            cold,
             supertable::n_docs(),
             gate.ceilings_first,
             gate.ceilings_second,
@@ -1260,9 +1262,11 @@ fn measure_routing_state_with(
         expected.label(),
         warm.map(|(p50, _, _, _)| fmt_time(p50))
             .unwrap_or_else(|| "not measured".into()),
-        cold.map(|value| fmt_get_class_breakdown(&value.split.first_query))
+        cold.as_ref()
+            .map(|value| fmt_get_class_breakdown(&value.split.first_query))
             .unwrap_or_else(|| "not measured".into()),
-        cold.map(|value| fmt_get_class_breakdown(&value.split.second_query))
+        cold.as_ref()
+            .map(|value| fmt_get_class_breakdown(&value.split.second_query))
             .unwrap_or_else(|| "not measured".into()),
     );
     RoutingStateStat {
@@ -1339,6 +1343,7 @@ fn emit_routing_states_with(
                         .unwrap_or_else(|| "N/A".into());
                     let cold_open = state
                         .cold
+                        .as_ref()
                         .map(|cold| {
                             format!(
                                 "{} / {}",
@@ -1347,7 +1352,7 @@ fn emit_routing_states_with(
                             )
                         })
                         .unwrap_or_else(|| "N/A".into());
-                    let cold_query = state.cold.map(|cold| cold.split.first_query);
+                    let cold_query = state.cold.as_ref().map(|cold| cold.split.first_query);
                     vec![
                         text(state.label),
                         text(state.expected.label()),
@@ -1483,7 +1488,7 @@ fn emit_transitions_with(
 fn query_state_costs(states: &[RoutingStateStat]) -> [cost::QueryStateCost; 4] {
     let mut out = [cost::QueryStateCost::default(); 4];
     for (slot, state) in out.iter_mut().zip(states) {
-        let cold = state.cold;
+        let cold = state.cold.as_ref();
         *slot = cost::QueryStateCost {
             // Vector states carry a numeric recall; FTS/SQL states carry a
             // tier-attribution string that intentionally parses to None.
@@ -1576,9 +1581,12 @@ struct RoutingStateStat {
     cold: Option<RoutingColdStat>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RoutingColdStat {
     split: storage_meter::ColdStoreSplit,
+    /// The first cold query's reads, printed when the tier check fails.
+    /// Empty where the driver does not trace.
+    first_query_trace: Vec<storage_meter::TraceEntry>,
     open_wall_s: f64,
     open_cpu_s: Option<f64>,
     query_wall_s: f64,
@@ -1597,6 +1605,7 @@ struct RoutingColdStat {
 fn routing_cold_from_measurement(cold: ColdStoreMeasurement) -> RoutingColdStat {
     RoutingColdStat {
         split: cold.split,
+        first_query_trace: Vec::new(),
         open_wall_s: cold.open_wall_s,
         open_cpu_s: cold.open_cpu_s,
         query_wall_s: cold.first_wall_s,
@@ -1640,7 +1649,7 @@ fn assert_expected_tiers(
 fn assert_expected_cold_reads(
     label: &str,
     expected: ExpectedTiers,
-    split: &storage_meter::ColdStoreSplit,
+    cold: &RoutingColdStat,
     n_docs: usize,
     // Per-modality GET ceilings: a vector cold probe reads a handful
     // of cells, an FTS one reads dozens of posting blocks — numbers
@@ -1658,6 +1667,7 @@ fn assert_expected_cold_reads(
     // width. Scale the allowance rather than the measurement (a real
     // regression still trips it; legitimate geometry no longer does).
     // Exactly 1 at dim 1024, so every synthetic run is unchanged.
+    let split = &cold.split;
     let width_scale = (crate::corpus::dim() as u64).div_ceil(1024);
     // The ceiling tables assume a width-1 probe (one coalesced cell-GET);
     // a stamped law width w reads w cells by design, adding w-1 GETs to
@@ -1709,6 +1719,16 @@ fn assert_expected_cold_reads(
         ExpectedTiers::HiddenOnly => user_data == 0 && (hidden_data > 0 || hidden_manifest > 0),
         ExpectedTiers::Both => user_data > 0 && (hidden_data > 0 || hidden_manifest > 0),
     };
+    if !valid {
+        // Print every counted read: the counts alone do not say which
+        // files were read, so they cannot say who read them.
+        log_query_read_trace(
+            label,
+            "first cold query",
+            &cold.first_query_trace,
+            usize::MAX,
+        );
+    }
     assert!(
         valid,
         "{label}: unexpected cold data reads (user data GET={user_data}, \
@@ -3660,7 +3680,7 @@ pub mod vector {
         );
         let meter = storage_meter::wrap(Arc::clone(&built.storage));
         let trace_enabled = cold_trace_enabled();
-        let mut first_query_trace = None;
+        let mut first_query_trace = Vec::new();
         let mut steady_trace = None;
         let measured = cold_store::measure_cold_store(
             &meter,
@@ -3680,9 +3700,8 @@ pub mod vector {
                 (consumer, tiers::RetryingTempDir::from(cache_dir))
             },
             |(consumer, _cache)| {
-                if trace_enabled {
-                    meter.start_trace();
-                }
+                // Always traced, so a failed tier check can print the reads.
+                meter.start_trace();
                 let _ = consumer
                     .reader()
                     .expect("reader")
@@ -3695,9 +3714,7 @@ pub mod vector {
                         None,
                     )
                     .unwrap_or_else(|e| panic!("metered cold-first vector_search: {e}"));
-                if trace_enabled {
-                    first_query_trace = Some(meter.take_trace());
-                }
+                first_query_trace = meter.take_trace();
             },
             |(consumer, _cache), i| {
                 let q = &steady_queries[i % steady_queries.len()];
@@ -3738,14 +3755,20 @@ pub mod vector {
             |(consumer, _cache)| settle_cold_fills(consumer),
         );
         log_cold_split(label, &measured.split);
-        if let Some(trace) = first_query_trace {
-            log_query_read_trace(label, "first cold query", &trace);
+        if trace_enabled {
+            log_query_read_trace(
+                label,
+                "first cold query",
+                &first_query_trace,
+                COLD_TRACE_PRINT_MAX,
+            );
         }
         if let Some(trace) = steady_trace {
-            log_query_read_trace(label, "steady cold query", &trace);
+            log_query_read_trace(label, "steady cold query", &trace, COLD_TRACE_PRINT_MAX);
         }
         Some(RoutingColdStat {
             split: measured.split,
+            first_query_trace,
             open_wall_s: measured.open_wall_s,
             open_cpu_s: measured.open_cpu_s,
             query_wall_s: measured.first_wall_s,
@@ -3849,7 +3872,7 @@ pub mod vector {
         );
     }
 
-    fn routing_cold_to_measurement(cold: RoutingColdStat) -> ColdStoreMeasurement {
+    fn routing_cold_to_measurement(cold: &RoutingColdStat) -> ColdStoreMeasurement {
         ColdStoreMeasurement {
             split: cold.split,
             open_wall_s: cold.open_wall_s,
@@ -4213,7 +4236,7 @@ pub mod vector {
                     phases.warm,
                     phases.cold,
                 );
-                cold_split_pre = pre_drain_state.cold.map(|cold| cold.split);
+                cold_split_pre = pre_drain_state.cold.as_ref().map(|cold| cold.split);
                 routing_states.push(pre_drain_state);
 
                 let before_drain = consumer_meter.snapshot();
@@ -4986,7 +5009,7 @@ pub mod vector {
                         phases.warm,
                         phases.cold,
                     );
-                    cold_split_post = post_compact.cold;
+                    cold_split_post = post_compact.cold.as_ref().map(routing_cold_to_measurement);
                     routing_states.push(post_compact);
                 }
                 if !routing_states.is_empty() {
@@ -5064,7 +5087,7 @@ pub mod vector {
                 let warm_vec = cost::warm_from_vector(&recall_rows);
                 let cold_vec = cost::cold_from_vector(&recall_rows);
                 let cold_measured = if pre_post_drain {
-                    cold_split_post.map(routing_cold_to_measurement)
+                    cold_split_post
                 } else {
                     phases
                         .cold
@@ -5100,6 +5123,7 @@ pub mod vector {
                             )
                         })
                         .flatten()
+                        .as_ref()
                         .map(routing_cold_to_measurement)
                 };
                 // Serving NVMe working set for the occupancy / keep-warm
