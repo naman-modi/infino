@@ -227,6 +227,13 @@ pub struct ConnectionMemoryBudget {
     charge_change: Mutex<()>,
     // Sent on every release while a cold read is waiting, to all of them.
     released: Notify,
+    // Set on a merge's own budget ([`MergeChargeGroup`]): every charge on it is charged to this
+    // connection budget too. Such a budget is only charged, never reserved from.
+    parent: Option<Arc<ConnectionMemoryBudget>>,
+    // On a merge's own budget, what the merge is expected to charge at its peak while it runs.
+    expected: AtomicUsize,
+    // The merges' own budgets charging this one, of every table on the connection.
+    merges: Mutex<Vec<Weak<ConnectionMemoryBudget>>>,
 }
 
 /// Memory a holder can give back when the connection needs it for something
@@ -264,8 +271,13 @@ impl ConnectionMemoryBudget {
     /// A measure-only budget: counts usage but never refuses. The default when
     /// no limit is configured.
     pub fn measured() -> Arc<Self> {
+        Self::new(None, None)
+    }
+
+    /// A budget enforcing `limit`, charging `parent` too when it has one.
+    fn new(limit: Option<usize>, parent: Option<Arc<Self>>) -> Arc<Self> {
         Arc::new(Self {
-            limit: None,
+            limit,
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             denials: AtomicU64::new(0),
@@ -276,6 +288,9 @@ impl ConnectionMemoryBudget {
             charged: AtomicUsize::new(0),
             charge_change: Mutex::new(()),
             released: Notify::new(),
+            parent,
+            expected: AtomicUsize::new(0),
+            merges: Mutex::new(Vec::new()),
         })
     }
 
@@ -296,19 +311,16 @@ impl ConnectionMemoryBudget {
         let limit = (configured_bytes as u128 * ENFORCED_BUDGET_NUMERATOR
             / ENFORCED_BUDGET_DENOMINATOR) as usize;
 
-        Arc::new(Self {
-            limit: Some(limit),
-            used: AtomicUsize::new(0),
-            peak_used: AtomicUsize::new(0),
-            denials: AtomicU64::new(0),
-            reclaimers: Mutex::new(Vec::new()),
-            cold_read_bytes: Mutex::new(0),
-            cold_read_waiters: AtomicUsize::new(0),
-            background_bytes: AtomicUsize::new(0),
-            charged: AtomicUsize::new(0),
-            charge_change: Mutex::new(()),
-            released: Notify::new(),
-        })
+        Self::new(Some(limit), None)
+    }
+
+    /// A budget enforcing at least `room` bytes: [`Self::with_limit`]
+    /// enforces only its share of what it is given, so it is given more.
+    #[cfg(test)]
+    pub(crate) fn enforcing_at_least(room: u64) -> Arc<Self> {
+        let configured =
+            (u128::from(room) * ENFORCED_BUDGET_DENOMINATOR).div_ceil(ENFORCED_BUDGET_NUMERATOR);
+        Self::with_limit(configured as u64)
     }
 
     /// Map a configured byte value to a budget: `0` is measure-only
@@ -644,22 +656,35 @@ impl ConnectionMemoryBudget {
     /// too. `used` grows first, so a share measured between the two sees
     /// less room, never more.
     fn grow_charged(&self, n: usize) {
+        // The connection first, so a merge's own count never runs ahead of it.
+        if let Some(parent) = &self.parent {
+            parent.grow_charged(n);
+        }
         self.change_charge(|| {
             self.grow_unchecked(n);
             self.charged.fetch_add(n, Ordering::Relaxed);
         });
     }
 
-    /// Give back `n` bytes of background work without waking waiting cold
-    /// reads: a merge's buffers move down and up as it runs, and only its
-    /// end ([`Reservation`]'s drop) frees room worth waking them for.
-    /// `charged` shrinks first, for the same reason as in
-    /// [`Self::grow_charged`].
-    fn release_charged_quietly(&self, n: usize) {
+    /// Give back `n` bytes of background work, waking waiting cold reads
+    /// only when `wake`: a merge's buffers move down and up as it runs, and
+    /// only its end ([`Reservation`]'s drop) frees room worth waking them
+    /// for. `charged` shrinks first, for the same reason as in
+    /// [`Self::grow_charged`], and a merge's own count before the
+    /// connection's.
+    fn release_charged(&self, n: usize, wake: bool) {
         self.change_charge(|| {
             self.charged.fetch_sub(n, Ordering::Relaxed);
-            self.used.fetch_sub(n, Ordering::Relaxed);
+            match wake {
+                true => self.release(n),
+                false => {
+                    self.used.fetch_sub(n, Ordering::Relaxed);
+                }
+            }
         });
+        if let Some(parent) = &self.parent {
+            parent.release_charged(n, wake);
+        }
     }
 
     /// Raise the recorded peak to `used_now` if it's a new maximum.
@@ -786,6 +811,40 @@ impl ConnectionMemoryBudget {
         self.limit.map(|limit| limit.saturating_mul(percent) / 100)
     }
 
+    /// Room for another merge: bytes under the ceiling beside what
+    /// background work holds now ([`Self::charged`]), less what the merges
+    /// charging this budget, of every table, have yet to charge of what each
+    /// is expected to ([`MergeChargeGroup`]). `None` for a measure-only
+    /// budget, which has room for any merge.
+    ///
+    /// Room ignores what caches and queries' working memory reserve: the
+    /// budget keeps no count of what of it could be given back, so it cannot
+    /// tell the two apart, and caches already reserve beside merge charges.
+    /// No room is kept here for foreground work. Read under the lock that
+    /// charge changes take, so a merge's charge moving between its own count
+    /// and this one is never counted as room.
+    pub(crate) fn merge_room(&self) -> Option<usize> {
+        let limit = self.limit?;
+        let _settled = self
+            .charge_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let unspent: usize = self
+            .merges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|merge| {
+                merge
+                    .expected
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(merge.charged())
+            })
+            .sum();
+        Some(limit.saturating_sub(self.charged()).saturating_sub(unspent))
+    }
+
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.
     pub(crate) fn remaining(&self) -> Option<usize> {
         self.limit.map(|limit| limit.saturating_sub(self.used()))
@@ -887,7 +946,7 @@ impl Reservation {
         let by = by.min(self.size);
         self.size -= by;
         if self.background {
-            self.budget.release_charged_quietly(by);
+            self.budget.release_charged(by, false);
         } else {
             self.budget.release(by);
         }
@@ -918,10 +977,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.background {
-            self.budget.change_charge(|| {
-                self.budget.charged.fetch_sub(self.size, Ordering::Relaxed);
-                self.budget.release(self.size);
-            });
+            self.budget.release_charged(self.size, true);
         } else {
             self.budget.release(self.size);
         }
@@ -968,6 +1024,45 @@ impl Charge {
     #[cfg(test)]
     pub(crate) fn size(&self) -> usize {
         self.0.as_ref().map_or(0, Reservation::size)
+    }
+}
+
+/// One merge's charges, counted on their own as well as in the connection
+/// budget: the merge charges [`Self::budget`], and each charge lands in the
+/// connection budget it was made from too.
+#[derive(Debug)]
+pub(crate) struct MergeChargeGroup {
+    budget: Arc<ConnectionMemoryBudget>,
+}
+
+impl MergeChargeGroup {
+    /// A group for one merge charging `connection`, expected to charge
+    /// `expected` at its peak: until it has, the connection's
+    /// [`ConnectionMemoryBudget::merge_room`] leaves the rest out.
+    pub(crate) fn new(connection: &Arc<ConnectionMemoryBudget>, expected: usize) -> Self {
+        let budget = ConnectionMemoryBudget::new(None, Some(Arc::clone(connection)));
+        budget.expected.store(expected, Ordering::Relaxed);
+        let mut merges = connection
+            .merges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        merges.retain(|merge| merge.strong_count() > 0);
+        merges.push(Arc::downgrade(&budget));
+        drop(merges);
+        Self { budget }
+    }
+
+    /// The budget the merge charges.
+    pub(crate) fn budget(&self) -> &Arc<ConnectionMemoryBudget> {
+        &self.budget
+    }
+}
+
+impl Drop for MergeChargeGroup {
+    /// The merge has run, so it is expected to charge nothing more, though
+    /// its budget may outlive it.
+    fn drop(&mut self) {
+        self.budget.expected.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1218,6 +1313,42 @@ mod tests {
         held.set_with(|| 150);
         assert_eq!(held.size(), 150);
         drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// What a merge charges in the charge group test.
+    const MERGE_BYTES: usize = 3000;
+    /// What something else holds charged beside it.
+    const BESIDE_BYTES: usize = 500;
+
+    #[test]
+    fn a_merge_charge_group_counts_its_own_charges() {
+        let budget = ConnectionMemoryBudget::measured();
+        let group = MergeChargeGroup::new(&budget, 0);
+        let beside = budget.charge(BESIDE_BYTES);
+        let mut held = Charge::on(Some(group.budget()));
+        held.to(MERGE_BYTES);
+        let rows = group.budget().charge(MERGE_BYTES);
+        assert_eq!(
+            (group.budget().charged(), budget.charged(), budget.used()),
+            (
+                2 * MERGE_BYTES,
+                2 * MERGE_BYTES + BESIDE_BYTES,
+                2 * MERGE_BYTES + BESIDE_BYTES
+            ),
+            "the connection holds the merge's charges and the rest"
+        );
+        held.to(MERGE_BYTES / 2);
+        drop(rows);
+        assert_eq!(
+            (group.budget().charged(), budget.charged()),
+            (MERGE_BYTES / 2, MERGE_BYTES / 2 + BESIDE_BYTES),
+            "shrinks and drops move both"
+        );
+        drop(held);
+        drop(group);
+        assert_eq!(budget.charged(), BESIDE_BYTES);
+        drop(beside);
         assert_eq!(budget.used(), 0);
     }
 
