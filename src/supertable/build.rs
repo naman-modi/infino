@@ -112,9 +112,10 @@ where
         for (task, slot) in tasks.iter().zip(&results) {
             let bytes = cost(task).clamp(1, budget);
             gate.acquire(bytes, budget);
-            // Checked once there is room: a task that failed while this
-            // waited is what made it.
+            // Checked after waiting: the room may have come from a task that
+            // just failed.
             if failed.load(Ordering::Acquire) {
+                gate.release(bytes);
                 break;
             }
             let (gate, failed, run_one) = (&gate, &failed, &run_one);
@@ -123,14 +124,11 @@ where
                     gate,
                     bytes,
                     failed,
-                    finished: false,
+                    ok: false,
                 };
                 let result = run_one(task);
-                if result.is_err() {
-                    failed.store(true, Ordering::Release);
-                }
+                share.ok = result.is_ok();
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                share.finished = true;
             });
         }
     });
@@ -147,22 +145,20 @@ where
     Ok(out)
 }
 
-/// A running task's share of a [`MemoryGate`], given back when the task ends,
-/// by a panic too: a share a panicked task kept would leave the caller waiting
-/// for room that never comes, where the scope should re-raise the panic. A
-/// task that ends before `finished` is set panicked, and that stops further
-/// tasks from starting, as an error does. The flag is the task's own, so a
-/// task run while its thread unwinds from another panic is not counted.
+/// A running task's share of a [`MemoryGate`], given back however the task
+/// ends. A task that ends without `ok`, by an error or a panic, stops new tasks.
+/// `ok` is the task's own: `thread::panicking()` would also count a task run
+/// while its thread unwinds from another panic.
 struct TaskShare<'a> {
     gate: &'a MemoryGate,
     bytes: u64,
     failed: &'a AtomicBool,
-    finished: bool,
+    ok: bool,
 }
 
 impl Drop for TaskShare<'_> {
     fn drop(&mut self) {
-        if !self.finished {
+        if !self.ok {
             self.failed.store(true, Ordering::Release);
         }
         self.gate.release(self.bytes);
@@ -338,12 +334,13 @@ mod tests {
         assert_eq!(most.load(Ordering::Acquire), 1);
     }
 
-    /// A task that panics gives its share back, so the call re-raises the
-    /// panic instead of waiting for room the task kept, and starts no task
-    /// after it. Each task fills the budget, so the next waits for the
-    /// panicked one's share.
     #[test]
     fn a_panicking_task_reaches_the_caller_instead_of_hanging_it() {
+        // Each task fills the budget, so the second waits for the first's
+        // share, and the first panics. This test pins:
+        // - the panicked task gives its share back, so the call returns;
+        // - the panic reaches the caller;
+        // - no task starts after it.
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
             let started = AtomicUsize::new(0);
